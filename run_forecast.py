@@ -54,6 +54,7 @@ sys.stdout.reconfigure(line_buffering=True)
 # ---------------------------------------------------------------------------
 
 DATA_PATH = Path("data/turingAI_forecasting_challenge_dataset.csv")
+VAL_PATH  = Path("data/turingAI_forecasting_challenge_validation_dataset.csv")
 SUB_DIR   = Path("submission")
 OUT_DIR   = Path("model_outputs")
 
@@ -88,7 +89,9 @@ t0 = time.time()
 print("Loading data…")
 
 raw = pd.read_csv(DATA_PATH, low_memory=False)
-raw["dt"]   = pd.to_datetime(raw["dt"], format="mixed", errors="coerce")
+if VAL_PATH.exists():
+    raw = pd.concat([raw, pd.read_csv(VAL_PATH, low_memory=False)], ignore_index=True)
+raw["dt"]   = pd.to_datetime(raw["dt"], format="mixed", errors="coerce", utc=True).dt.tz_convert(None)
 raw["date"] = raw["dt"].dt.normalize()
 raw = raw[raw["value"] != -9999].copy()
 
