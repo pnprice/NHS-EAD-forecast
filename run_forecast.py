@@ -14,7 +14,9 @@ Two Phase 1 feature selections are run:
                            refits on rolling 90-day windows so Phase 1b data range adds no
                            leakage to model coefficients.
 
-No weather or bank-holiday features are used.
+Weather features (8 engineered variables from Open-Meteo observed history) are
+included as structural predictors, evaluated at the target day. No bank-holiday
+features are used.
 
 Usage
 -----
@@ -42,8 +44,10 @@ from sklearn.preprocessing import StandardScaler
 
 from utils import (
     OUTCOME, FLOOR_LOOKBACK, PRED_MAX,
+    RAIN_CAP, WIND_CAP, HEAVY_RAIN_THRESH,
     clean_column_names, _mse,
     PartialElasticNetCV,
+    load_weather, fetch_weather, WEATHER_PATH,
 )
 
 warnings.filterwarnings("ignore")
@@ -76,7 +80,9 @@ GLOBAL_DEV_END = pd.Timestamp("2024-09-30") if VALIDATE else DEV_END
 
 _DOW_NAMES     = ["dow_mon", "dow_tue", "dow_wed", "dow_thu", "dow_fri", "dow_sat"]
 _FOURIER_NAMES = ["sin1_annual", "cos1_annual", "sin2_annual", "cos2_annual"]
-_CAL_COLS      = set(_DOW_NAMES) | set(_FOURIER_NAMES)
+_WX_NAMES      = ["wx_coldness", "wx_hotness", "wx_coldness2", "wx_below_freezing",
+                  "wx_rain_sum", "wx_heavy_rain", "wx_snowfall_sum", "wx_wind_max"]
+_CAL_COLS      = set(_DOW_NAMES) | set(_FOURIER_NAMES) | set(_WX_NAMES)
 
 SUB_DIR.mkdir(exist_ok=True)
 OUT_DIR.mkdir(exist_ok=True)
@@ -152,6 +158,32 @@ for col in predictor_cols:
     )
 df = df.dropna(subset=[OUTCOME]).reset_index(drop=True)
 
+# Weather features (observed; evaluated at target day in training/prediction)
+wx_raw = load_weather()
+wx_end_needed = ORIGIN_END + pd.Timedelta(days=HORIZON)
+if wx_raw["date"].max() < wx_end_needed:
+    new_start = (wx_raw["date"].max() + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+    new_end   = wx_end_needed.strftime("%Y-%m-%d")
+    try:
+        wx_ext = fetch_weather(start=new_start, end=new_end, save_path=None)
+        wx_raw = pd.concat([wx_raw, wx_ext], ignore_index=True)
+        wx_raw.to_csv(WEATHER_PATH, index=False)
+        print(f"  Extended weather cache to {new_end}")
+    except Exception as _wx_exc:
+        print(f"  WARNING: could not extend weather to {new_end}: {_wx_exc}")
+        print("  Proceeding with available data (missing dates will be forward-filled).")
+wx_raw["wx_coldness"]       = (10 - wx_raw["temperature_2m_mean"]).clip(lower=0)
+wx_raw["wx_hotness"]        = (wx_raw["temperature_2m_mean"] - 25).clip(lower=0)
+wx_raw["wx_coldness2"]      = (5  - wx_raw["temperature_2m_mean"]).clip(lower=0)
+wx_raw["wx_below_freezing"] = (wx_raw["temperature_2m_min"] < 0).astype(float)
+wx_raw["wx_rain_sum"]       = wx_raw["rain_sum"].clip(upper=RAIN_CAP)
+wx_raw["wx_heavy_rain"]     = (wx_raw["rain_sum"] > HEAVY_RAIN_THRESH).astype(float)
+wx_raw["wx_snowfall_sum"]   = wx_raw["snowfall_sum"]
+wx_raw["wx_wind_max"]       = wx_raw["wind_speed_10m_max"].clip(upper=WIND_CAP)
+df = df.merge(wx_raw[["date"] + _WX_NAMES], on="date", how="left")
+for col in _WX_NAMES:
+    df[col] = df[col].interpolate(method="linear", limit_direction="both").ffill().bfill()
+
 # Rolling summary features + lagged EAD
 roll_candidates = [c for c in predictor_cols if c not in _CAL_COLS]
 rolling_cols: dict[str, pd.Series] = {}
@@ -174,20 +206,23 @@ for base_col in list(metric_name_map.keys()):
         if base_col + suffix in df.columns:
             metric_name_map[base_col + suffix] = metric_name_map[base_col]
 
-# Skewness correction (operational columns only; calendar/Fourier exempt)
+# Skewness correction (operational columns only; calendar/weather/Fourier exempt)
+# Skewness and min are computed from dev data only; transform is applied to all rows.
+df_dev_skew = df[df["date"] <= DEV_END]
 skip_transform = {c for c in predictors if c in _CAL_COLS}
 for col in predictors:
     if col in skip_transform:
         continue
-    x = df[col].to_numpy(dtype=float)
-    skew_val = float(stats.skew(x, nan_policy="omit"))
+    x_dev = df_dev_skew[col].to_numpy(dtype=float)
+    skew_val = float(stats.skew(x_dev, nan_policy="omit"))
     if abs(skew_val) > 1:
-        if skew_val > 1 and np.all(x > 0):
-            df[col] = np.log1p(x)
+        if skew_val > 1 and np.all(x_dev > 0):
+            df[col] = np.log1p(df[col])
         elif skew_val > 1:
-            df[col] = np.sqrt(x - x.min() + 1)
+            x_min = float(x_dev.min())
+            df[col] = np.sqrt((df[col] - x_min + 1).clip(lower=0))
         else:
-            df[col] = x ** 2
+            df[col] = df[col] ** 2
 
 # ---------------------------------------------------------------------------
 # 2. PHASE 1 — FEATURE SELECTION (development data only)
