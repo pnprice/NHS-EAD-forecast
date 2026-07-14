@@ -21,6 +21,9 @@ venv/
 
 # Large data files (contest dataset, not redistributable)
 data/turingAI_forecasting_challenge_dataset.csv
+data/turingAI_forecasting_challenge_validation_dataset.csv
+data/turingAI_forecasting_challenge_validation_dataset*.zip
+data/__MACOSX/
 
 # Model output intermediates (large, reproducible)
 model_outputs/
